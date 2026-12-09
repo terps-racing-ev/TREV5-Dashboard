@@ -159,8 +159,6 @@ class CANManager:
     def _decode_frame(
         self, msg: can.Message, db: cantools.database.Database | None
     ) -> tuple[str, dict[str, Any], dict[str, Any]] | None:
-        if msg.is_error_frame or msg.is_remote_frame:
-            return None
         db = db or self._db_for(msg.channel)
         if db is None:
             return None
@@ -187,6 +185,9 @@ class CANManager:
             return None
 
     def _handle_received_frame(self, interface: str, msg: can.Message) -> None:
+        if msg.is_remote_frame or msg.is_error_frame or msg.is_fd:
+            return
+
         result = self._decode_frame(msg, self._db_for(interface))
         if self.on_frame is None:
             return
@@ -212,11 +213,6 @@ class CANManager:
             "dlc": msg.dlc,
             "data": msg.data.hex(),
             "extended": msg.is_extended_id,
-            "remote": msg.is_remote_frame,
-            "error": msg.is_error_frame,
-            "fd": msg.is_fd,
-            "bitrate_switch": msg.bitrate_switch,
-            "error_state_indicator": msg.error_state_indicator,
             "decoded": decoded,
         })
     
