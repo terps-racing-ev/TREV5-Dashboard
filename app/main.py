@@ -64,7 +64,8 @@ def main():
         return resolve_active_dbc_paths(ROOT_DIR / "config", CAN_INTERFACES)
 
     dbc_paths = resolve_dbc_paths()
-    if not any(dbc_paths.values()):
+    stream_port = os.getenv("TREV_CAN_WS_PORT")
+    if not any(dbc_paths.values()) and (not stream_port or sim_mode):
         print("No active DBC files found. Exiting.")
         return
     
@@ -75,18 +76,38 @@ def main():
     
     # Shared state for all threads to access values
     shared_data = LatestValuesTable()
-    
-    can_mgr = CANManager(shared_data=shared_data, dbc_paths=dbc_paths, sim_mode=sim_mode)
+
+    can_stream = None
+    if stream_port:
+        from app.can_stream import CANStream
+
+        if not stream_port.isascii() or not stream_port.isdecimal() or not 1 <= int(stream_port) <= 65535:
+            raise SystemExit("TREV_CAN_WS_PORT must be a TCP port between 1 and 65535")
+        can_stream = CANStream()
+
+    can_mgr = CANManager(
+        shared_data=shared_data, dbc_paths=dbc_paths, sim_mode=sim_mode,
+        on_frame=can_stream.publish if can_stream else None,
+    )
     dashboard = Dashboard(shared_data=shared_data, config_path=config_path)
     
     # Load DBC
     if not can_mgr.load_dbc():
         print("Failed to load .dbc file. Exiting.")
         return
+
+    if can_stream:
+        stream_host = os.getenv("TREV_CAN_WS_HOST", "127.0.0.1")
+        try:
+            can_stream.start(stream_host, int(stream_port))
+        except OSError as exc:
+            raise SystemExit(f"Could not start CAN WebSocket on {stream_host}:{stream_port}: {exc}") from exc
     
     print("Starting CAN listener...")
     print(f"Simulation mode: {'enabled' if sim_mode else 'disabled'}")
     if not can_mgr.start_can_listener(CAN_INTERFACES):
+        if can_stream:
+            can_stream.stop()
         print("Failed to start CAN listener. Exiting.")
         return
         
@@ -106,9 +127,6 @@ def main():
     ui_thread.name = "UI"
     ui_thread.start()
 
-    # TODO wifi thread
-    # TODO where does io belong
-        
     try:
         while True:
             can_mgr.replace_dbc_paths(resolve_dbc_paths())
@@ -134,6 +152,8 @@ def main():
         
         # Clean up CAN bus
         can_mgr.stop()
+        if can_stream:
+            can_stream.stop()
         
         print("Shutdown complete.")
 

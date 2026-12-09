@@ -2,6 +2,8 @@
 
 import time
 import threading
+from collections.abc import Callable
+from math import isfinite
 from numbers import Number
 from pathlib import Path
 from typing import Optional, Dict, Any, Mapping, Sequence
@@ -29,6 +31,7 @@ class CANManager:
         dbc_paths: Path | Mapping[str, Path | Sequence[Path]] | None = None,
         sim_mode: bool = False,
         dbc_path: Path | None = None,
+        on_frame: Callable[[dict[str, Any]], None] | None = None,
     ):
         self.db: Optional[cantools.database.Database] = None
         dbc_paths = dbc_paths or dbc_path
@@ -50,6 +53,7 @@ class CANManager:
         
         # Simulation mode
         self.sim_mode = sim_mode
+        self.on_frame = on_frame
 
     @staticmethod
     def _coerce_paths(value: Path | Sequence[Path]) -> tuple[Path, ...]:
@@ -83,16 +87,17 @@ class CANManager:
     
     def load_dbc(self) -> bool:
         try:
-            self.dbs = {
+            databases = {
                 interface: load_merged_dbc(paths)
                 for interface, paths in self.dbc_paths.items()
                 if paths
             }
-            if not self.dbs:
+            if not databases and (self.on_frame is None or self.sim_mode):
                 print("No active DBC files configured")
                 return False
-            self.db = next(iter(self.dbs.values()), None)
             self._dbc_mtimes_ns = self._current_dbc_mtimes()
+            self.dbs = databases
+            self.db = next(iter(databases.values()), None)
             for interface, db in self.dbs.items():
                 print(
                     f"Loaded {len(db.messages)} message(s) from {len(self.dbc_paths[interface])} DBC file(s) for {interface}"
@@ -148,13 +153,20 @@ class CANManager:
 
     def decode_message(self, msg: can.Message, db: Optional[cantools.database.Database] = None) -> Dict[str, Any]:
         """Decode a CAN message with the DBC for its bus and update shared data."""
+        result = self._decode_frame(msg, db)
+        return result[2] if result is not None else {}
+
+    def _decode_frame(
+        self, msg: can.Message, db: cantools.database.Database | None
+    ) -> tuple[str, dict[str, Any], dict[str, Any]] | None:
         db = db or self._db_for(msg.channel)
         if db is None:
-            return {}
+            return None
 
         try:
             # Find the message definition by arbitration ID
-            dbc_message = db.get_message_by_frame_id(msg.arbitration_id)
+            frame_id = msg.arbitration_id | (0x80000000 if msg.is_extended_id else 0)
+            dbc_message = db.get_message_by_frame_id(frame_id)
             # Decode the message data twice so we keep raw numbers for gauge math
             # while also preserving enum labels for display.
             decoded = dbc_message.decode(msg.data, decode_choices=False)
@@ -164,13 +176,45 @@ class CANManager:
             }
             # Update shared data (now keyed by signal name)
             self.shared_data.update(decoded, display_decoded)
-            return display_decoded
+            return dbc_message.name, decoded, display_decoded
         except KeyError:
             # Message ID not in database
-            return {}
+            return None
         except Exception as e:
             print(f"Error decoding message {msg.arbitration_id:X}: {e}")
-            return {}
+            return None
+
+    def _handle_received_frame(self, interface: str, msg: can.Message) -> None:
+        if msg.is_remote_frame or msg.is_error_frame or msg.is_fd:
+            return
+
+        result = self._decode_frame(msg, self._db_for(interface))
+        if self.on_frame is None:
+            return
+
+        decoded = None
+        if result is not None:
+            name, signals, display_signals = result
+            decoded = {
+                "name": name,
+                "signals": {
+                    key: None if isinstance(value, float) and not isfinite(value) else value
+                    for key, value in signals.items()
+                },
+                "choices": {
+                    key: value for key, value in display_signals.items() if isinstance(value, str)
+                },
+            }
+        self.on_frame({
+            "type": "can.frame",
+            "bus": interface,
+            "timestamp": msg.timestamp,
+            "id": msg.arbitration_id,
+            "dlc": msg.dlc,
+            "data": msg.data.hex(),
+            "extended": msg.is_extended_id,
+            "decoded": decoded,
+        })
     
     def start_can_listener(
         self, interfaces: str | Sequence[str] = ("can0", "can1"), bitrate: int = BAUD_RATE
@@ -209,7 +253,7 @@ class CANManager:
                     self.buses.append(bus)
                 msg = bus.recv(timeout=1.0)
                 if msg is not None:
-                    self.decode_message(msg, self._db_for(interface))
+                    self._handle_received_frame(interface, msg)
             except Exception as e:
                 if not self._rx_thread_active:
                     break
