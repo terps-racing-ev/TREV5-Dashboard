@@ -1,0 +1,63 @@
+import {Gauge, Colors} from "gauge.slint";
+
+export component SimpleGauge inherits Rectangle {
+    in property <Gauge> gauge;
+
+    x: gauge.box_xywh[0] * 1px;
+    y: gauge.box_xywh[1] * 1px;
+    width: gauge.box_xywh[2] * 1px;
+    height: gauge.box_xywh[3] * 1px;
+    clip: true;
+
+    private property <length> text-inset: 5px;
+    private property <float> color-blend: {
+        let span = gauge.max-val - gauge.min-val;
+        gauge.is-stale || span <= 0 ? 0.0 : clamp((gauge.value - gauge.min-val) / span, 0.0, 1.0)
+    }
+    private property <brush> text-brush: gauge.gradient-text
+        ? Colors.interpolate(gauge.min-color, gauge.max-color, color-blend)
+        : Colors.from_rgb(gauge.text-color);
+
+    background: {
+        if gauge.box-color.length == 0 {
+            transparent
+        } else if gauge.gradient-box {
+            Colors.interpolate(gauge.min-color, gauge.max-color, color-blend)
+        } else {
+            Colors.from_rgb(gauge.box-color)
+        }
+    }
+
+    border-width: gauge.border-color.length == 0 ? 0px : 1px;
+    border-color: gauge.border-color.length == 0 ? transparent : gauge.gradient-border
+        ? Colors.interpolate(gauge.min-color, gauge.max-color, color-blend)
+        : Colors.from_rgb(gauge.border-color);
+
+    label := Text {
+        x: root.text-inset;
+        y: root.text-inset;
+        width: max(0px, root.width - 2 * root.text-inset);
+        height: root.gauge.show-value
+            ? min(28px, max(0px, root.height / 2 - root.text-inset))
+            : max(0px, root.height - 2 * root.text-inset);
+        text: root.gauge.label;
+        color: root.text-brush;
+        font-size: min(20px, self.height);
+        horizontal-alignment: root.gauge.show-value ? left : center;
+        vertical-alignment: center;
+        overflow: elide;
+    }
+
+    if gauge.show-value : Text {
+        x: root.text-inset;
+        y: label.y + label.height;
+        width: label.width;
+        height: max(0px, root.height - self.y - root.text-inset);
+        text: root.gauge.is-stale ? "---" : root.gauge.value.to-fixed(root.gauge.decimal-places);
+        color: root.text-brush;
+        font-size: min(64px, self.height * 0.75, self.width / max(1, self.text.character-count));
+        horizontal-alignment: center;
+        vertical-alignment: center;
+        overflow: elide;
+    }
+}

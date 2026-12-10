@@ -1,0 +1,26 @@
+import { Gauge } from "gauges/gauge.slint";
+import { SimpleGauge } from "gauges/simple_gauge.slint";
+import { UnsignedLinearGauge, SignedLinearGauge } from "gauges/linear_gauge.slint";
+export component Dash inherits Window {
+    // in: init parameter
+    in property <int> canvas-width;
+    in property <int> canvas-height;
+    in property <color> canvas-color;
+    in property <[Gauge]> gauges;
+
+    width: root.canvas-width * 1px;
+    height: root.canvas-height * 1px;
+    background: root.canvas-color;
+
+    for gauge in root.gauges: Rectangle {
+        if gauge.type == "SimpleGauge" : SimpleGauge {
+            gauge: gauge;
+        }
+        if gauge.type == "UnsignedLinearGauge" : UnsignedLinearGauge {
+            gauge: gauge;
+        }
+        if gauge.type == "SignedLinearGauge" : SignedLinearGauge {
+            gauge: gauge;
+        }
+    }
+}

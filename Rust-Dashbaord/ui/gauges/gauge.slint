@@ -1,0 +1,44 @@
+export global Colors {
+    // t is blend factor
+    // 0 gives start, 1 gives end
+    public pure function interpolate(start: [int], end: [int], t: float) -> brush {
+        return from_rgb(end).mix(from_rgb(start), t);
+    }
+
+    public pure function from_rgb(color: [int]) -> brush {
+        return rgb(color[0], color[1], color[2]);
+    }
+}
+
+export struct Gauge {
+    type: string,
+    label: string,
+
+    box_xywh: [int] = [0, 0, 0, 0], // x, y, width, height
+
+    min_val: float,
+    max_val: float,
+    value: float =          0,
+    is_stale: bool =        true, // Must be updated in app logic
+
+    // Not shared between different gauges
+    default_value: int =    0,
+    decimal_places: int =   0,
+    show_value: bool =      true,
+
+    box_color: [int] =      [0, 0, 0],          // black
+    border_color: [int] =   [255, 255, 255],    // white
+    fill_color: [int] =     [0, 200, 0],        // green
+    text_color: [int] =     [255, 255, 255],    // white
+    min_color: [int] =      [255, 0, 0],        // red
+    max_color: [int] =      [0, 200, 0],        // green
+    neg_color: [int] =      [255, 0, 0],        // red
+    pos_color: [int] =      [0, 200, 0],        // green
+
+    gradient_text: bool =   false,
+    gradient_box: bool =    false,
+    gradient_border: bool = false,
+    gradient_fill: bool =   false,
+
+    vertical: bool =        true,
+}

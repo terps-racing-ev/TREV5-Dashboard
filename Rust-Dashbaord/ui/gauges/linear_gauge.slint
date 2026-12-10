@@ -1,0 +1,92 @@
+import {Gauge, Colors} from "gauge.slint";
+
+component LinearGauge inherits Rectangle {
+    in property <Gauge> gauge;
+    in property <bool> signed: false;
+
+    x: gauge.box_xywh[0] * 1px;
+    y: gauge.box_xywh[1] * 1px;
+    width: gauge.box_xywh[2] * 1px;
+    height: gauge.box_xywh[3] * 1px;
+    clip: true;
+
+    pure function ratio-for(value: float) -> float {
+        let span = gauge.max-val - gauge.min-val;
+        return span <= 0 ? 0.0 : clamp((value - gauge.min-val) / span, 0.0, 1.0);
+    }
+    private property <float> fill-ratio: ratio-for(gauge.value);
+    private property <float> zero-ratio: signed ? ratio-for(0.0) : 0.0;
+    private property <float> fill-start: min(zero-ratio, fill-ratio);
+    private property <float> fill-end: max(zero-ratio, fill-ratio);
+    private property <float> fill-span: fill-end - fill-start;
+    private property <[int]> fill-color: !signed ? gauge.fill-color
+        : gauge.value < 0 ? gauge.neg-color : gauge.pos-color;
+    private property <float> color-blend: gauge.is-stale ? 0.0 : fill-ratio;
+    private property <brush> text-brush: gauge.gradient-text
+        ? Colors.interpolate(gauge.min-color, gauge.max-color, color-blend)
+        : Colors.from_rgb(gauge.text-color);
+
+    background: {
+        if gauge.box-color.length == 0 {
+            transparent
+        } else if gauge.gradient-box {
+            Colors.interpolate(gauge.min-color, gauge.max-color, color-blend)
+        } else {
+            Colors.from_rgb(gauge.box-color)
+        }
+    }
+
+    Rectangle {
+        x: root.gauge.vertical ? 0px : root.width * root.fill-start;
+        y: root.gauge.vertical ? root.height * (1.0 - root.fill-end) : 0px;
+        width: root.gauge.vertical ? root.width : root.width * root.fill-span;
+        height: root.gauge.vertical ? root.height * root.fill-span : root.height;
+        background: root.gauge.gradient-fill
+            ? Colors.interpolate(root.gauge.min-color, root.gauge.max-color, root.color-blend)
+            : Colors.from_rgb(root.fill-color);
+    }
+
+    if signed && gauge.max-val > gauge.min-val : Rectangle {
+        width: root.gauge.vertical ? root.width : 1px;
+        height: root.gauge.vertical ? 1px : root.height;
+        x: root.gauge.vertical ? 0px
+            : clamp(root.width * root.zero-ratio - self.width / 2, 0px, max(0px, root.width - self.width));
+        y: root.gauge.vertical
+            ? clamp(root.height * (1.0 - root.zero-ratio) - self.height / 2, 0px, max(0px, root.height - self.height))
+            : 0px;
+        background: white;
+    }
+
+    Rectangle {
+        border-width: root.gauge.border-color.length == 0 ? 0px : 1px;
+        border-color: root.gauge.border-color.length == 0 ? transparent : root.gauge.gradient-border
+            ? Colors.interpolate(root.gauge.min-color, root.gauge.max-color, root.color-blend)
+            : Colors.from_rgb(root.gauge.border-color);
+    }
+
+    Text {
+        x: 5px;
+        y: 1px;
+        width: max(0px, root.width - 10px);
+        text: root.gauge.label;
+        color: root.text-brush;
+        overflow: elide;
+    }
+
+    if gauge.show-value : Text {
+        x: 5px;
+        y: root.gauge.vertical ? root.height / 2 : 0px;
+        width: max(0px, root.width - 10px);
+        height: root.gauge.vertical ? root.height / 2 : root.height;
+        text: root.gauge.is-stale ? "---" : root.gauge.value.to-fixed(root.gauge.decimal-places);
+        color: root.text-brush;
+        horizontal-alignment: root.gauge.vertical ? center : right;
+        vertical-alignment: center;
+    }
+}
+
+export component UnsignedLinearGauge inherits LinearGauge {}
+
+export component SignedLinearGauge inherits LinearGauge {
+    signed: true;
+}
