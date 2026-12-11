@@ -1,12 +1,29 @@
 use crate::Gauge;
 use serde::{Deserialize, Deserializer};
 use slint::ModelRc;
-use std::{error::Error, fs::File, io::BufReader, path::Path};
+use std::{collections::HashMap, error::Error, fs::File, io::BufReader, path::Path, time::Instant};
+
+#[cfg(target_os = "linux")]
+use std::{io::ErrorKind, path::PathBuf};
+
+pub(super) const DEFAULT_CONFIG_PATH: &str = "config/config.json";
+pub(super) type SignalGaugeMap = HashMap<String, (usize, Option<Instant>)>;
 
 #[derive(Deserialize)]
 pub(super) struct Config {
     active_dashboard_id: String,
     dashboards: Vec<Dashboard>,
+    #[cfg(target_os = "linux")]
+    can_dbcs: Option<HashMap<String, Vec<PathBuf>>>,
+}
+
+#[cfg(target_os = "linux")]
+#[derive(Deserialize)]
+struct DbcCatalogEntry {
+    path: PathBuf,
+    enabled: Option<bool>,
+    #[serde(default)]
+    priority: i32,
 }
 
 impl Config {
@@ -19,6 +36,44 @@ impl Config {
         self.dashboards
             .iter()
             .find(|dashboard| dashboard.id == self.active_dashboard_id)
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(super) fn can_dbcs(
+        &self,
+        config_dir: &Path,
+    ) -> Result<HashMap<String, Vec<PathBuf>>, Box<dyn Error>> {
+        if let Some(can_dbcs) = &self.can_dbcs {
+            return Ok(can_dbcs.clone());
+        }
+
+        let path = config_dir.join("dbc_catalog.json");
+        let file = match File::open(&path) {
+            Ok(file) => file,
+            Err(err) if err.kind() == ErrorKind::NotFound => return Ok(HashMap::new()),
+            Err(err) => return Err(format!("Cannot open {}: {err}", path.display()).into()),
+        };
+        let catalog: HashMap<String, Vec<DbcCatalogEntry>> =
+            serde_json::from_reader(BufReader::new(file))
+                .map_err(|err| format!("Cannot parse {}: {err}", path.display()))?;
+
+        Ok(catalog
+            .into_iter()
+            .map(|(bus, mut entries)| {
+                // Load lower priorities first so later definitions take precedence.
+                entries.sort_by(|a, b| {
+                    a.priority
+                        .cmp(&b.priority)
+                        .then_with(|| a.path.cmp(&b.path))
+                });
+                let paths = entries
+                    .into_iter()
+                    .filter(|entry| entry.enabled.unwrap_or(true))
+                    .map(|entry| entry.path)
+                    .collect();
+                (bus, paths)
+            })
+            .collect())
     }
 }
 
@@ -37,8 +92,16 @@ pub(super) struct Dashboard {
 }
 
 impl Dashboard {
-    pub(super) fn gauge_rows(&self) -> Vec<Gauge> {
-        self.gauges.iter().map(Gauge::from).collect()
+    pub(super) fn gauge_rows(&self) -> (Vec<Gauge>, SignalGaugeMap) {
+        let mut rows = Vec::with_capacity(self.gauges.len());
+        let mut signal_gauges = HashMap::new();
+        for (index, gauge) in self.gauges.iter().enumerate() {
+            if let Some(signal) = gauge.signal.as_ref().filter(|signal| !signal.is_empty()) {
+                signal_gauges.insert(signal.clone(), (index, None));
+            }
+            rows.push(Gauge::from(gauge));
+        }
+        (rows, signal_gauges)
     }
 }
 
@@ -46,6 +109,7 @@ impl Dashboard {
 struct GaugeConfig {
     r#type: String,
     label: String,
+    signal: Option<String>,
     box_xywh: [i32; 4],
     min_val: f32,
     max_val: f32,
@@ -120,19 +184,19 @@ impl From<&GaugeConfig> for Gauge {
 
 #[cfg(test)]
 mod tests {
-    use super::Config;
+    use super::{Config, DEFAULT_CONFIG_PATH};
     use slint::Model;
+    use std::path::Path;
 
     #[test]
-    fn loads_trev5_sample_dashboard() {
-        let config = Config::load(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/sample-dashboard.json"
-        ))
-        .unwrap();
+    fn loads_bundled_trev5_dashboard() {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join(DEFAULT_CONFIG_PATH);
+        let config = Config::load(path).unwrap();
         let dashboard = config.active_dashboard().unwrap();
         assert!(dashboard.display.width > 0 && dashboard.display.height > 0);
-        assert!(!dashboard.gauge_rows().is_empty());
+        let (rows, signal_gauges) = dashboard.gauge_rows();
+        assert!(!rows.is_empty());
+        assert_eq!(signal_gauges.get("VCU_Speed_MPH"), Some(&(0, None)));
     }
 
     #[test]
@@ -147,6 +211,7 @@ mod tests {
                      "min_val": 0, "max_val": 99, "show_value": false, "border_color": null},
                     {"type": "UnsignedLinearGauge", "label": "VOLTAGE", "box_xywh": [100, 0, 100, 100],
                      "min_val": 300, "max_val": 455, "value": 400, "vertical": false,
+                     "signal": "HVC_Pack_Voltage",
                      "box_color": [35, 49, 70], "fill_color": [48, 150, 112]},
                     {"type": "SignedLinearGauge", "label": "CURRENT", "box_xywh": [0, 100, 100, 100],
                      "min_val": -200, "max_val": 200, "value": -80, "neg_color": [190, 78, 75]}
@@ -155,8 +220,10 @@ mod tests {
         }"#).unwrap();
         let dashboard = config.active_dashboard().unwrap();
         assert_eq!(dashboard.display.bg_color, [17, 24, 39]);
-        let rows = dashboard.gauge_rows();
+        let (rows, signal_gauges) = dashboard.gauge_rows();
         assert_eq!(rows.len(), 3);
+        assert_eq!(signal_gauges.len(), 1);
+        assert_eq!(signal_gauges.get("HVC_Pack_Voltage"), Some(&(1, None)));
         assert_eq!(rows[0].r#type.as_str(), "SimpleGauge");
         assert!(!rows[0].show_value);
         assert_eq!(rows[0].border_color.row_count(), 0);

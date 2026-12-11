@@ -1,5 +1,25 @@
 {
   "brightness": 100,
+  "can_dbcs": {
+    "can0": [
+      "config/can0.dbc",
+      "config/dbcs/can0/ControlsBus.dbc",
+      "config/dbcs/can0/DAQ-Firmware.dbc",
+      "config/dbcs/can0/hvc-2.dbc",
+      "config/dbcs/can0/master.dbc",
+      "config/dbcs/can0/VCU.dbc",
+      "config/dbcs/can0/Inverter.dbc",
+      "config/dbcs/can0/Baby_MOBO.dbc"
+    ],
+    "can1": [
+      "config/can1.dbc",
+      "config/dbcs/can1/DAQ-Firmware.dbc",
+      "config/dbcs/can1/hvc.dbc",
+      "config/dbcs/can1/Inverter.dbc",
+      "config/dbcs/can1/Baby_MOBO.dbc",
+      "config/dbcs/can1/VCU.dbc"
+    ]
+  },
   "active_dashboard_id": "dash-1780453775974-76300",
   "dashboards": [
     {
