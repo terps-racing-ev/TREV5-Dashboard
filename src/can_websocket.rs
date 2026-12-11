@@ -1,10 +1,13 @@
 //! WebSocket bridge for the CAN manager.
 //!
 //! One thread owns the listener and every client; handshakes run on
-//! short-lived threads of their own. It talks to the CAN manager over two
-//! channels: received frames come in on one, frames to transmit go out on the
-//! other, with a wakeup socket so the CAN manager sends them right away. The CAN
-//! manager owns the sockets and does all CAN I/O.
+//! short-lived threads of their own. It talks to the CAN manager over three
+//! channels: received frames come in on one, frames to transmit and config
+//! reloads go out on the others, with a wakeup socket so the CAN manager
+//! handles them right away. The CAN manager owns the sockets and does all CAN I/O.
+//!
+//! Clients pick a protocol by path. `/config` is the config protocol in
+//! `config_websocket`. Any other path is the CAN stream below.
 //!
 //! Server -> client, one text message per received frame:
 //! `{"bus":"can0","timestamp":1.5,"id":291,"extended":false,"remote":false,
@@ -13,9 +16,10 @@
 //! Client -> server, to transmit a data frame:
 //! `{"bus":"can0","id":291,"extended":false,"data":"0102"}`
 
+use crate::config_websocket::{self, ConfigServer, Reload};
 use can_decode::DecodedMessage;
 use serde::Deserialize;
-use serde_json::json;
+use serde_json::{Value, json};
 use socketcan::{CanDataFrame, CanFrame, EmbeddedFrame, ExtendedId, Frame, Id, StandardId};
 use std::{
     collections::HashMap,
@@ -23,11 +27,17 @@ use std::{
     io::Write,
     net::{IpAddr, SocketAddr, TcpListener, TcpStream},
     os::unix::net::UnixStream,
+    path::PathBuf,
     sync::mpsc::{self, Receiver, RecvTimeoutError, Sender, SyncSender, TrySendError},
     thread::{self, JoinHandle},
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
-use tungstenite::{Error as WsError, Message, Utf8Bytes, WebSocket, protocol::WebSocketConfig};
+use tungstenite::{
+    Error as WsError, Message, Utf8Bytes, WebSocket,
+    handshake::server::{ErrorResponse, Request, Response},
+    http::StatusCode,
+    protocol::WebSocketConfig,
+};
 
 const QUEUE_SIZE: usize = 1024;
 const MAX_CLIENTS: usize = 16;
@@ -52,14 +62,26 @@ pub struct TxFrame {
 pub struct CanLink {
     pub to_ws: SyncSender<RxFrame>,
     pub from_ws: Receiver<TxFrame>,
+    /// New dashboards from config clients. Drained after a wakeup, like `from_ws`.
+    pub reload: Receiver<Reload>,
     /// Becomes readable when `from_ws` has new frames, so the CAN manager can
     /// poll it next to the CAN sockets. Non-blocking; drain it before `from_ws`.
     pub wake: UnixStream,
 }
 
+/// Which protocol a client asked for in its handshake path.
+enum Route {
+    Can,
+    Config,
+}
+
 /// Starts the WebSocket thread if `TREV_CAN_WS_PORT` is set.
 /// `TREV_CAN_WS_HOST` sets the bind address (default 127.0.0.1).
-pub fn start() -> io::Result<Option<(JoinHandle<()>, CanLink)>> {
+/// Config clients replace the file at `config_path`; `document` is its contents.
+pub fn start(
+    config_path: PathBuf,
+    document: Value,
+) -> io::Result<Option<(JoinHandle<()>, CanLink)>> {
     let Ok(port) = env::var("TREV_CAN_WS_PORT") else {
         return Ok(None);
     };
@@ -76,15 +98,18 @@ pub fn start() -> io::Result<Option<(JoinHandle<()>, CanLink)>> {
 
     let (to_ws, from_can) = mpsc::sync_channel(QUEUE_SIZE);
     let (to_can, from_ws) = mpsc::sync_channel(QUEUE_SIZE);
+    let (reload_to_can, reload) = mpsc::channel();
     let (wake, notify) = UnixStream::pair()?;
     wake.set_nonblocking(true)?;
     notify.set_nonblocking(true)?;
+    let config = ConfigServer::new(config_path, document, reload_to_can);
     let thread = thread::Builder::new()
         .name("can-websocket".into())
-        .spawn(move || run(listener, from_can, to_can, notify))?;
+        .spawn(move || run(listener, from_can, to_can, notify, config))?;
     let link = CanLink {
         to_ws,
         from_ws,
+        reload,
         wake,
     };
     Ok(Some((thread, link)))
@@ -99,6 +124,7 @@ fn run(
     from_can: Receiver<RxFrame>,
     to_can: SyncSender<TxFrame>,
     mut notify: UnixStream,
+    mut config: ConfigServer,
 ) {
     let mut clients: Vec<WebSocket<TcpStream>> = Vec::new();
     // Handshakes run on short-lived threads so a slow client can't stall the
@@ -106,7 +132,7 @@ fn run(
     let (handshake_done, handshakes) = mpsc::channel();
     let mut pending = 0;
     loop {
-        while clients.len() + pending < MAX_CLIENTS {
+        while clients.len() + config.len() + pending < MAX_CLIENTS {
             match listener.accept() {
                 Ok((tcp, _)) => pending += spawn_handshake(tcp, handshake_done.clone()),
                 Err(err) if err.kind() == io::ErrorKind::WouldBlock => break,
@@ -117,12 +143,16 @@ fn run(
             }
         }
 
-        for ws in handshakes.try_iter() {
+        for accepted in handshakes.try_iter() {
             pending -= 1;
-            clients.extend(ws);
+            match accepted {
+                Some((Route::Can, ws)) => clients.push(ws),
+                Some((Route::Config, ws)) => config.add(ws),
+                None => {}
+            }
         }
 
-        let mut queued = false;
+        let mut queued = config.poll();
         clients.retain_mut(|ws| read_client(ws, &to_can, &mut queued));
         if queued {
             // A full buffer already holds an unread wakeup, so WouldBlock is fine.
@@ -147,7 +177,7 @@ fn run(
 }
 
 /// Returns 1 if the handshake thread started, so the caller can count it.
-fn spawn_handshake(tcp: TcpStream, done: Sender<Option<WebSocket<TcpStream>>>) -> usize {
+fn spawn_handshake(tcp: TcpStream, done: Sender<Option<(Route, WebSocket<TcpStream>)>>) -> usize {
     let spawned = thread::Builder::new()
         .name("can-ws-handshake".into())
         .spawn(move || {
@@ -156,18 +186,43 @@ fn spawn_handshake(tcp: TcpStream, done: Sender<Option<WebSocket<TcpStream>>>) -
     usize::from(spawned.is_ok())
 }
 
-fn handshake(tcp: TcpStream) -> Option<WebSocket<TcpStream>> {
+fn handshake(tcp: TcpStream) -> Option<(Route, WebSocket<TcpStream>)> {
     // Blocking handshake with a short timeout, then non-blocking from then on.
     tcp.set_read_timeout(Some(HANDSHAKE_TIMEOUT)).ok()?;
     tcp.set_write_timeout(Some(HANDSHAKE_TIMEOUT)).ok()?;
     tcp.set_nodelay(true).ok()?;
-    let config = WebSocketConfig::default()
+    let mut route = Route::Can;
+    let pick_route = |request: &Request, response: Response| {
+        route = route_for(request.uri().path())?;
+        Ok(response)
+    };
+    let mut ws = tungstenite::accept_hdr(tcp, pick_route).ok()?;
+    let config = match route {
+        Route::Can => can_ws_config(),
+        Route::Config => config_websocket::ws_config(),
+    };
+    ws.set_config(|current| *current = config);
+    ws.get_ref().set_nonblocking(true).ok()?;
+    Some((route, ws))
+}
+
+fn route_for(path: &str) -> Result<Route, ErrorResponse> {
+    match path {
+        "/config" => Ok(Route::Config),
+        "/" | "/can" => Ok(Route::Can),
+        _ => {
+            let mut response = ErrorResponse::new(Some("unknown path\n".into()));
+            *response.status_mut() = StatusCode::NOT_FOUND;
+            Err(response)
+        }
+    }
+}
+
+fn can_ws_config() -> WebSocketConfig {
+    WebSocketConfig::default()
         .max_message_size(Some(1024))
         .max_frame_size(Some(1024))
-        .max_write_buffer_size(256 * 1024);
-    let ws = tungstenite::accept_with_config(tcp, Some(config)).ok()?;
-    ws.get_ref().set_nonblocking(true).ok()?;
-    Some(ws)
+        .max_write_buffer_size(256 * 1024)
 }
 
 /// Returns false when the client should be dropped. Sets `queued` when a
@@ -213,7 +268,7 @@ fn write_client(ws: &mut WebSocket<TcpStream>, message: Message) -> bool {
     }
 }
 
-fn ok_or_would_block(result: tungstenite::Result<()>) -> bool {
+pub(crate) fn ok_or_would_block(result: tungstenite::Result<()>) -> bool {
     match result {
         Ok(()) => true,
         Err(WsError::Io(err)) => err.kind() == io::ErrorKind::WouldBlock,
@@ -294,6 +349,15 @@ mod tests {
     }
 
     #[test]
+    fn routes_by_path() {
+        assert!(matches!(route_for("/"), Ok(Route::Can)));
+        assert!(matches!(route_for("/can"), Ok(Route::Can)));
+        assert!(matches!(route_for("/config"), Ok(Route::Config)));
+        let response = route_for("/other").err().unwrap();
+        assert_eq!(response.status(), StatusCode::NOT_FOUND);
+    }
+
+    #[test]
     fn rejects_bad_requests() {
         let parse = |text| parse_tx(text).err();
         assert_eq!(
@@ -305,5 +369,192 @@ mod tests {
             Some("invalid_data")
         );
         assert_eq!(parse("{}"), Some("invalid_request"));
+    }
+
+    type Client = WebSocket<tungstenite::stream::MaybeTlsStream<TcpStream>>;
+
+    fn connect(port: u16, path: &str) -> tungstenite::Result<Client> {
+        let (ws, _) = tungstenite::connect(format!("ws://127.0.0.1:{port}{path}"))?;
+        if let tungstenite::stream::MaybeTlsStream::Plain(tcp) = ws.get_ref() {
+            tcp.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        }
+        Ok(ws)
+    }
+
+    fn request(ws: &mut Client, message: Value) {
+        ws.send(Message::text(message.to_string())).unwrap();
+    }
+
+    /// Reads messages until one has the given `type`.
+    fn next_of_type(ws: &mut Client, kind: &str) -> Value {
+        loop {
+            let text = ws.read().unwrap().into_text().unwrap();
+            let message: Value = serde_json::from_str(&text).unwrap();
+            if message["type"] == kind {
+                return message;
+            }
+        }
+    }
+
+    #[test]
+    fn config_clients_switch_and_upload_dashboards() {
+        let dir = env::temp_dir().join(format!(
+            "dash-ws-test-{}",
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("config.json");
+        let dashboard = |id: &str, bg: u8| {
+            json!({"id": id, "name": id, "display": {"width": 800, "height": 480, "bg_color": [bg, bg, bg]},
+                   "gauges": [{"type": "SimpleGauge", "label": "SPEED", "signal": "Speed",
+                               "box_xywh": [0, 0, 10, 10], "min_val": 0, "max_val": 99}]})
+        };
+        let document = json!({
+            "brightness": 100,
+            "can_dbcs": {"can0": ["config/can0.dbc"]},
+            "active_dashboard_id": "a",
+            "dashboards": [dashboard("a", 0), dashboard("b", 9)],
+        });
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (to_ws, from_can) = mpsc::sync_channel(QUEUE_SIZE);
+        let (to_can, _from_ws) = mpsc::sync_channel(QUEUE_SIZE);
+        let (reload_to_can, reload) = mpsc::channel();
+        let (mut wake, notify) = UnixStream::pair().unwrap();
+        notify.set_nonblocking(true).unwrap();
+        let config = ConfigServer::new(path.clone(), document.clone(), reload_to_can);
+        let server = thread::spawn(move || run(listener, from_can, to_can, notify, config));
+
+        assert!(connect(port, "/nope").is_err());
+        let mut ws = connect(port, "/config").unwrap();
+        let mut watcher = connect(port, "/config").unwrap();
+        let mut can = connect(port, "/").unwrap();
+
+        request(&mut ws, json!({"type": "get_config", "req": 1}));
+        let reply = next_of_type(&mut ws, "config");
+        assert_eq!(reply["req"], 1);
+        assert_eq!(reply["revision"], 0);
+        assert_eq!(reply["config"], document);
+
+        // Switching saves the file, reloads the CAN manager, wakes it, and
+        // tells every config client.
+        request(
+            &mut ws,
+            json!({"type": "set_active_dashboard", "req": "s", "id": "b"}),
+        );
+        let reply = next_of_type(&mut ws, "result");
+        assert_eq!(
+            reply,
+            json!({"type": "result", "req": "s", "ok": true, "revision": 1})
+        );
+        let changed = next_of_type(&mut watcher, "config_changed");
+        assert_eq!(changed["revision"], 1);
+        assert_eq!(changed["active_dashboard_id"], "b");
+        let reloaded = reload.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert_eq!(reloaded.dashboard.display.bg_color, [9, 9, 9]);
+        wake.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        assert_eq!(io::Read::read(&mut wake, &mut [0; 8]).unwrap(), 1);
+        let saved: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert_eq!(saved["active_dashboard_id"], "b");
+        assert_eq!(saved["brightness"], 100);
+
+        request(
+            &mut ws,
+            json!({"type": "set_active_dashboard", "req": 2, "id": "zzz"}),
+        );
+        assert_eq!(
+            next_of_type(&mut ws, "result")["error"],
+            "unknown_dashboard"
+        );
+
+        // An upload based on an old revision is refused.
+        let mut upload = document.clone();
+        upload["dashboards"][0]["gauges"] = json!([]);
+        request(
+            &mut ws,
+            json!({"type": "put_config", "req": 3, "base_revision": 0, "config": upload}),
+        );
+        assert_eq!(next_of_type(&mut ws, "result")["error"], "conflict");
+
+        request(
+            &mut ws,
+            json!({"type": "put_config", "req": 4, "base_revision": 1, "config": upload}),
+        );
+        let reply = next_of_type(&mut ws, "result");
+        assert_eq!(reply["ok"], true);
+        assert_eq!(reply["revision"], 2);
+        let reloaded = reload.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert!(reloaded.dashboard.signal_gauges().is_empty());
+
+        let mut invalid = upload.clone();
+        invalid["active_dashboard_id"] = json!("zzz");
+        request(
+            &mut ws,
+            json!({"type": "put_config", "req": 5, "config": invalid}),
+        );
+        let reply = next_of_type(&mut ws, "result");
+        assert_eq!(reply["error"], "invalid_config");
+        assert!(
+            reply["detail"]
+                .as_str()
+                .unwrap()
+                .contains("active_dashboard_id")
+        );
+
+        let mut new_dbcs = upload.clone();
+        new_dbcs["can_dbcs"] = json!({});
+        request(
+            &mut ws,
+            json!({"type": "put_config", "req": 6, "config": new_dbcs}),
+        );
+        assert_eq!(
+            next_of_type(&mut ws, "result")["error"],
+            "dbc_change_unsupported"
+        );
+
+        request(&mut ws, json!({"type": "reboot", "req": 7}));
+        let reply = next_of_type(&mut ws, "result");
+        assert_eq!(
+            (reply["req"].clone(), reply["error"].clone()),
+            (json!(7), json!("invalid_request"))
+        );
+
+        // A big upload fits on the config path. The bundled config is about 50 KB.
+        let mut big = upload.clone();
+        big["notes"] = json!("x".repeat(200 * 1024));
+        request(
+            &mut ws,
+            json!({"type": "put_config", "req": 8, "config": big}),
+        );
+        assert_eq!(next_of_type(&mut ws, "result")["ok"], true);
+        let saved: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert_eq!(saved, big);
+
+        // The CAN stream still works next to config clients.
+        let frame =
+            CanFrame::Data(CanDataFrame::new(StandardId::new(0x123).unwrap(), &[1, 2]).unwrap());
+        to_ws
+            .send(RxFrame {
+                bus: "can0",
+                timestamp: SystemTime::now(),
+                frame,
+                decoded: None,
+            })
+            .unwrap();
+        let text = can.read().unwrap().into_text().unwrap();
+        let message: Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(
+            (message["id"].clone(), message["data"].clone()),
+            (json!(0x123), json!("0102"))
+        );
+
+        drop(to_ws);
+        server.join().unwrap();
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }

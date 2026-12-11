@@ -1,13 +1,25 @@
-use crate::Gauge;
+use crate::{Dash, Gauge};
 use serde::{Deserialize, Deserializer};
-use slint::ModelRc;
-use std::{collections::HashMap, error::Error, fs::File, io::BufReader, path::Path, time::Instant};
+use serde_json::Value;
+use slint::{Color, ModelRc, VecModel};
+use std::{
+    collections::{HashMap, HashSet},
+    error::Error,
+    fs::File,
+    io::BufReader,
+    path::Path,
+    rc::Rc,
+    time::Instant,
+};
 
 #[cfg(target_os = "linux")]
 use std::{io::ErrorKind, path::PathBuf};
 
 pub(super) const DEFAULT_CONFIG_PATH: &str = "config/config.json";
 pub(super) type SignalGaugeMap = HashMap<String, (usize, Option<Instant>)>;
+
+/// Gauge types `ui/dash.slint` can draw.
+const GAUGE_TYPES: [&str; 3] = ["SimpleGauge", "UnsignedLinearGauge", "SignedLinearGauge"];
 
 #[derive(Deserialize)]
 pub(super) struct Config {
@@ -27,15 +39,64 @@ struct DbcCatalogEntry {
 }
 
 impl Config {
+    #[cfg(test)]
     pub(super) fn load(path: impl AsRef<Path>) -> Result<Self, Box<dyn Error>> {
+        Ok(Self::from_document(&Self::read_document(path)?)?)
+    }
+
+    /// Reads the config file as JSON, keeping fields the dashboard doesn't use.
+    pub(super) fn read_document(path: impl AsRef<Path>) -> Result<Value, Box<dyn Error>> {
         let reader = BufReader::new(File::open(path)?);
         Ok(serde_json::from_reader(reader)?)
+    }
+
+    /// Parses and validates a config document.
+    pub(super) fn from_document(document: &Value) -> Result<Self, String> {
+        let config = Self::deserialize(document).map_err(|err| err.to_string())?;
+        config.validate()?;
+        Ok(config)
+    }
+
+    fn validate(&self) -> Result<(), String> {
+        let mut ids = HashSet::new();
+        for dashboard in &self.dashboards {
+            if !ids.insert(dashboard.id.as_str()) {
+                return Err(format!("duplicate dashboard id {:?}", dashboard.id));
+            }
+            let display = &dashboard.display;
+            if display.width <= 0 || display.height <= 0 {
+                return Err(format!(
+                    "dashboard {:?}: display size must be positive",
+                    dashboard.id
+                ));
+            }
+            for gauge in &dashboard.gauges {
+                if !GAUGE_TYPES.contains(&gauge.r#type.as_str()) {
+                    return Err(format!(
+                        "dashboard {:?}: unknown gauge type {:?}",
+                        dashboard.id, gauge.r#type
+                    ));
+                }
+            }
+        }
+        if self.active_dashboard().is_none() {
+            return Err("active_dashboard_id does not match a dashboard".into());
+        }
+        Ok(())
     }
 
     pub(super) fn active_dashboard(&self) -> Option<&Dashboard> {
         self.dashboards
             .iter()
             .find(|dashboard| dashboard.id == self.active_dashboard_id)
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(super) fn into_active_dashboard(self) -> Option<Dashboard> {
+        let id = self.active_dashboard_id;
+        self.dashboards
+            .into_iter()
+            .find(|dashboard| dashboard.id == id)
     }
 
     #[cfg(target_os = "linux")]
@@ -92,16 +153,29 @@ pub(super) struct Dashboard {
 }
 
 impl Dashboard {
-    pub(super) fn gauge_rows(&self) -> (Vec<Gauge>, SignalGaugeMap) {
-        let mut rows = Vec::with_capacity(self.gauges.len());
+    /// Shows this dashboard in place of the current one. Must run on the UI thread.
+    pub(super) fn show(&self, ui: &Dash) {
+        let display = &self.display;
+        let [r, g, b] = display.bg_color;
+        ui.set_canvas_width(display.width);
+        ui.set_canvas_height(display.height);
+        ui.set_canvas_color(Color::from_rgb_u8(r, g, b));
+        ui.set_gauges(Rc::new(VecModel::from(self.gauge_rows())).into());
+    }
+
+    pub(super) fn gauge_rows(&self) -> Vec<Gauge> {
+        self.gauges.iter().map(Gauge::from).collect()
+    }
+
+    /// Maps each signal to the index of its row in `gauge_rows`.
+    pub(super) fn signal_gauges(&self) -> SignalGaugeMap {
         let mut signal_gauges = HashMap::new();
         for (index, gauge) in self.gauges.iter().enumerate() {
             if let Some(signal) = gauge.signal.as_ref().filter(|signal| !signal.is_empty()) {
                 signal_gauges.insert(signal.clone(), (index, None));
             }
-            rows.push(Gauge::from(gauge));
         }
-        (rows, signal_gauges)
+        signal_gauges
     }
 }
 
@@ -185,6 +259,7 @@ impl From<&GaugeConfig> for Gauge {
 #[cfg(test)]
 mod tests {
     use super::{Config, DEFAULT_CONFIG_PATH};
+    use serde_json::{Value, json};
     use slint::Model;
     use std::path::Path;
 
@@ -194,14 +269,16 @@ mod tests {
         let config = Config::load(path).unwrap();
         let dashboard = config.active_dashboard().unwrap();
         assert!(dashboard.display.width > 0 && dashboard.display.height > 0);
-        let (rows, signal_gauges) = dashboard.gauge_rows();
-        assert!(!rows.is_empty());
-        assert_eq!(signal_gauges.get("VCU_Speed_MPH"), Some(&(0, None)));
+        assert!(!dashboard.gauge_rows().is_empty());
+        assert_eq!(
+            dashboard.signal_gauges().get("VCU_Speed_MPH"),
+            Some(&(0, None))
+        );
     }
 
     #[test]
     fn maps_trev5_gauge_fields() {
-        let config: Config = serde_json::from_str(r#"{
+        let config = Config::from_document(&json!({
             "active_dashboard_id": "driving",
             "dashboards": [{
                 "id": "driving",
@@ -217,10 +294,12 @@ mod tests {
                      "min_val": -200, "max_val": 200, "value": -80, "neg_color": [190, 78, 75]}
                 ]
             }]
-        }"#).unwrap();
+        }))
+        .unwrap();
         let dashboard = config.active_dashboard().unwrap();
         assert_eq!(dashboard.display.bg_color, [17, 24, 39]);
-        let (rows, signal_gauges) = dashboard.gauge_rows();
+        let rows = dashboard.gauge_rows();
+        let signal_gauges = dashboard.signal_gauges();
         assert_eq!(rows.len(), 3);
         assert_eq!(signal_gauges.len(), 1);
         assert_eq!(signal_gauges.get("HVC_Pack_Voltage"), Some(&(1, None)));
@@ -235,5 +314,41 @@ mod tests {
         assert_eq!(rows[2].r#type.as_str(), "SignedLinearGauge");
         assert_eq!(rows[2].value, -80.0);
         assert_eq!(rows[2].neg_color.row_data(0), Some(190));
+    }
+
+    fn two_dashboards() -> Value {
+        json!({
+            "brightness": 100,
+            "active_dashboard_id": "a",
+            "dashboards": [
+                {"id": "a", "display": {"width": 800, "height": 480, "bg_color": [0, 0, 0]},
+                 "gauges": [{"type": "SimpleGauge", "label": "SPEED", "box_xywh": [0, 0, 10, 10],
+                             "min_val": 0, "max_val": 99}]},
+                {"id": "b", "display": {"width": 800, "height": 480, "bg_color": [0, 0, 0]},
+                 "gauges": []}
+            ]
+        })
+    }
+
+    #[test]
+    fn rejects_invalid_documents() {
+        assert!(Config::from_document(&two_dashboards()).is_ok());
+        let reject = |edit: fn(&mut Value)| {
+            let mut document = two_dashboards();
+            edit(&mut document);
+            Config::from_document(&document).err().unwrap()
+        };
+        assert!(
+            reject(|d| d["active_dashboard_id"] = json!("missing")).contains("active_dashboard_id")
+        );
+        assert!(reject(|d| d["dashboards"][1]["id"] = json!("a")).contains("duplicate"));
+        assert!(
+            reject(|d| d["dashboards"][0]["gauges"][0]["type"] = json!("Dial"))
+                .contains("gauge type")
+        );
+        assert!(
+            reject(|d| d["dashboards"][1]["display"]["width"] = json!(0)).contains("display size")
+        );
+        assert!(!reject(|d| d["dashboards"] = json!("nope")).is_empty());
     }
 }

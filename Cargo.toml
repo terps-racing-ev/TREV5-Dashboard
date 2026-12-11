@@ -8,7 +8,7 @@ edition = "2024"
 [dependencies]
 serde = { version = "1.0.230", features = ["derive"] }
 serde_derive = "1.0.230"
-serde_json = "1.0.157"
+serde_json = { version = "1.0.157", features = ["preserve_order"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 can_decode = "0.7.2"
