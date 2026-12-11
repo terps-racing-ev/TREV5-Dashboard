@@ -15,9 +15,11 @@ def main():
     summary = json.load(open(sys.argv[1]))
     titles = dict(arg.split("=", 1) for arg in sys.argv[2:]) or {name: name for name in summary}
     for name, title in titles.items():
+        mixed = any(r.get("mixed") for r in summary[name])
         for direction, heading in (("can->ws", "CAN → WebSocket"), ("ws->can", "WebSocket → CAN")):
             print(f"#### {title}: {heading}\n")
-            print("| Rate per bus | Bus | Sent | Received | Lost | Pi kernel count | p50 ms | p90 ms "
+            first = "Receive rate per bus" if mixed else "Rate per bus"
+            print(f"| {first} | Bus | Sent | Received | Lost | Pi kernel count | p50 ms | p90 ms "
                   "| p99 ms | max ms | Pi-internal p50 / p99 ms | dash CPU mean / max % |")
             print("|---|---|--:|--:|--:|--:|--:|--:|--:|--:|--:|--:|")
             for r in summary[name]:

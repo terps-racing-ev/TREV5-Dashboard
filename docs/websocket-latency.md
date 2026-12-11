@@ -1,7 +1,7 @@
 # CAN WebSocket bridge: latency and drop test
 
 Measured December 2026 on real hardware, before and after four fixes to the
-bridge. The scripts are in `tools/ws_latency/`; see the README for how to run
+bridge, then with both directions at once. The scripts are in `tools/ws_latency/`; see the README for how to run
 them.
 
 ## Setup
@@ -109,6 +109,63 @@ core.
 | Handshake time over Wi-Fi | p50 23 ms, max 1,035 ms | p50 23 ms, max 1,034 ms |
 | Handshakes on the Pi itself | 30 of 30, p50 13 ms | 50 of 50, p50 14 ms |
 | Server replied to close | no (client reports an error) | 50 of 50, p50 10 ms |
+
+## Both directions at once
+
+The runs above test one direction at a time. This pass sends WebSocket
+transmit requests at a constant 100/s on `can0` only. At the same time, the
+tester sends CAN frames on both buses at an equal, increasing rate. Wi-Fi power
+save was off on both Pis. It ran twice:
+
+- **Transmit ID `0x7B0`:** the default. CAN gives the bus to the lower ID, so
+  the receive load (`0x7A0`/`0x7A1`) wins arbitration against the transmits.
+- **Transmit ID `0x100`:** the transmits win arbitration against the receive
+  load.
+
+| Receive rate per bus | Transmits lost, `0x7B0` | Transmit p50 / p99, `0x7B0` | Transmits lost, `0x100` | Transmit p50 / p99, `0x100` | Receive lost | Receive p50 | dash CPU mean |
+|---|--:|--:|--:|--:|--:|--:|--:|
+| 100/s | 0 | 12.4 / 23 ms | 1 | 12.5 / 22 ms | 0 | 5.5–6.1 ms | 17% |
+| 500/s | 0 | 5.6 / 31 ms | 0 | 5.4 / 37 ms | 0 | 6.3–6.8 ms | 47–48% |
+| 1000/s | 0 | 5.4 / 22 ms | 0 | 5.4 / 15 ms | 0 | 7.7–8.1 ms | 62% |
+| 2000/s | 0 | 6.0 / 34 ms | 1 | 5.8 / 72 ms | 0 | 8.3–8.7 ms | 63–65% |
+| bus max | 82 (8%) | 393 / 1,351 ms | 0 | 8.3 / 126 ms | 0 in the bridge | 45–57 ms | 80–83% |
+
+Receive p50 ranges cover both buses and both passes.
+
+- **No loss below bus max:** with transmits and receive load together, nothing
+  was lost in either direction up to 2000 frames/s per bus.
+- **Small cost:** receive p50 is about 1 ms higher than in the receive-only
+  runs (5.3–7.5 ms), and dashboard CPU is up to 7 points higher at the same
+  rate.
+- **Transmit latency at low load:** 12 ms at 100/s receive, about 5.5 ms at
+  500/s and above. When no CAN frames arrive, the bridge thread waits up to
+  10 ms before it reads client messages again, and receive traffic wakes it
+  sooner. Polling the client sockets instead of waiting on a timer would remove
+  this delay.
+- **Bus max with `0x7B0`:** the tester sends nonstop and wins every
+  arbitration. The dashboard's transmits wait, fill the 100-frame transmit
+  queue and get dropped. The Pi logged 82 `No buffer space available` errors,
+  one per lost frame. With `0x100`, all 1,000 transmits arrived and the Pi
+  logged no errors.
+- **Single losses with `0x100`:** two runs each lost one frame, with no
+  transmit errors logged. The Pi's `can0` driver counter shows 2 TX frames
+  dropped after the bridge's write succeeded, so the CAN adapter driver
+  probably lost them. The counter covers the time since the interface came up,
+  so it can't tie the drops to these runs.
+- **No receive loss in the bridge at bus max:** the Pi's kernel count on
+  `can0` minus the dashboard's own transmits equals what the WebSocket
+  delivered. The tester reports frames lost on `can0` because its own adapter
+  queue overflowed.
+
+A first attempt at this pass hit a 6.9 s Wi-Fi stall during the 1000/s run. It
+lost 444 transmits, plus about 5,650 received frames per bus at the slow
+client, and was re-run. Power save on was not tested in this mode.
+
+Run it with:
+
+```sh
+python3 trevie_test.py --url ws://<pi-address>:8765 --mode mixed --tx-rate 100 --tx-bus can0 [--tx-id 0x100]
+```
 
 ## Every run
 
@@ -230,4 +287,54 @@ with `tools/ws_latency/report.py`.
 | 500/s | can1 | 5000 | 5000 | 0 | 5194 | 10.383 | 14.858 | 99.61 | 168.752 | – | 9.1 / 11.9 |
 | 1000/s | can0 | 10000 | 10000 | 0 | 10000 | 10 | 13.513 | 20.384 | 87.542 | – | 9.6 / 13 |
 | 1000/s | can1 | 10000 | 10000 | 0 | 10000 | 10.005 | 13.632 | 20.319 | 87.444 | – | 9.6 / 13 |
+
+#### Mixed, transmit ID 0x7B0: CAN → WebSocket
+
+| Receive rate per bus | Bus | Sent | Received | Lost | Pi kernel count | p50 ms | p90 ms | p99 ms | max ms | Pi-internal p50 / p99 ms | dash CPU mean / max % |
+|---|---|--:|--:|--:|--:|--:|--:|--:|--:|--:|--:|
+| 100/s | can0 | 1000 | 1000 | 0 | 2288 | 5.521 | 8.556 | 99.947 | 120.631 | 1.636 / 3.18 | 17.1 / 21.9 |
+| 100/s | can1 | 1000 | 1000 | 0 | 1247 | 5.709 | 8.831 | 96.922 | 119.231 | 1.777 / 3.088 | 17.1 / 21.9 |
+| 500/s | can0 | 5000 | 5000 | 0 | 6812 | 6.654 | 26.584 | 105.587 | 120.313 | 1.754 / 6.396 | 48.1 / 64.7 |
+| 500/s | can1 | 5000 | 5000 | 0 | 5778 | 6.84 | 26.513 | 106.387 | 121.838 | 1.895 / 6.583 | 48.1 / 64.7 |
+| 1000/s | can0 | 10000 | 10000 | 0 | 11757 | 7.996 | 68.141 | 140.169 | 220.911 | 6.211 / 16.649 | 62.3 / 76 |
+| 1000/s | can1 | 10000 | 10000 | 0 | 10915 | 8.06 | 68.019 | 140.316 | 220.465 | 6.244 / 16.706 | 62.3 / 76 |
+| 2000/s | can0 | 20000 | 20000 | 0 | 25689 | 8.628 | 48.099 | 112.192 | 124.236 | – | 62.6 / 83.8 |
+| 2000/s | can1 | 20000 | 20000 | 0 | 25145 | 8.715 | 48.459 | 112.464 | 124.788 | – | 62.6 / 83.8 |
+| bus max | can0 | 73133 | 52101 | 21032 | 53019 | 53.523 | 80.249 | 167.279 | 199.976 | – | 83.1 / 95 |
+| bus max | can1 | 52726 | 52726 | 0 | 52726 | 45.609 | 59.738 | 158.411 | 178.952 | – | 83.1 / 95 |
+
+#### Mixed, transmit ID 0x7B0: WebSocket → CAN
+
+| Receive rate per bus | Bus | Sent | Received | Lost | Pi kernel count | p50 ms | p90 ms | p99 ms | max ms | Pi-internal p50 / p99 ms | dash CPU mean / max % |
+|---|---|--:|--:|--:|--:|--:|--:|--:|--:|--:|--:|
+| 100/s | can0 | 1000 | 1000 | 0 | 2288 | 12.408 | 21.788 | 23.411 | 33.5 | – | 17.1 / 21.9 |
+| 500/s | can0 | 1000 | 1000 | 0 | 6812 | 5.574 | 9.905 | 31.478 | 58.105 | – | 48.1 / 64.7 |
+| 1000/s | can0 | 1000 | 1000 | 0 | 11757 | 5.407 | 7.726 | 22.092 | 53.359 | – | 62.3 / 76 |
+| 2000/s | can0 | 1000 | 1000 | 0 | 25689 | 5.997 | 8.822 | 34.378 | 87.744 | – | 62.6 / 83.8 |
+| bus max | can0 | 1000 | 918 | 82 | 53019 | 392.942 | 1096.28 | 1350.94 | 1745.34 | – | 83.1 / 95 |
+
+#### Mixed, transmit ID 0x100: CAN → WebSocket
+
+| Receive rate per bus | Bus | Sent | Received | Lost | Pi kernel count | p50 ms | p90 ms | p99 ms | max ms | Pi-internal p50 / p99 ms | dash CPU mean / max % |
+|---|---|--:|--:|--:|--:|--:|--:|--:|--:|--:|--:|
+| 100/s | can0 | 1000 | 1000 | 0 | 2377 | 5.681 | 11.248 | 134.879 | 223.487 | 1.565 / 2.942 | 17.1 / 21.9 |
+| 100/s | can1 | 1000 | 1000 | 0 | 1321 | 6.094 | 11.453 | 144.515 | 232.914 | 1.821 / 3.029 | 17.1 / 21.9 |
+| 500/s | can0 | 5000 | 5000 | 0 | 7061 | 6.289 | 55.175 | 162.899 | 218.875 | 1.928 / 7.371 | 47.3 / 64.2 |
+| 500/s | can1 | 5000 | 5000 | 0 | 5989 | 6.429 | 55.494 | 164.501 | 220.538 | 2.018 / 7.389 | 47.3 / 64.2 |
+| 1000/s | can0 | 10000 | 10000 | 0 | 12483 | 7.685 | 55.859 | 142.399 | 219.398 | 7.083 / 17.842 | 62.2 / 75.9 |
+| 1000/s | can1 | 10000 | 10000 | 0 | 11560 | 7.706 | 55.993 | 142.201 | 219.352 | 7.117 / 17.881 | 62.2 / 75.9 |
+| 2000/s | can0 | 20000 | 20000 | 0 | 25954 | 8.271 | 49.992 | 171.574 | 217.09 | – | 64.9 / 83.6 |
+| 2000/s | can1 | 20000 | 20000 | 0 | 25746 | 8.361 | 50.435 | 172.211 | 217.299 | – | 64.9 / 83.6 |
+| bus max | can0 | 75963 | 51283 | 24680 | 52283 | 57.31 | 77.866 | 224.455 | 251.485 | – | 80.1 / 95.6 |
+| bus max | can1 | 52753 | 52753 | 0 | 52753 | 45.057 | 60.07 | 196.096 | 231.787 | – | 80.1 / 95.6 |
+
+#### Mixed, transmit ID 0x100: WebSocket → CAN
+
+| Receive rate per bus | Bus | Sent | Received | Lost | Pi kernel count | p50 ms | p90 ms | p99 ms | max ms | Pi-internal p50 / p99 ms | dash CPU mean / max % |
+|---|---|--:|--:|--:|--:|--:|--:|--:|--:|--:|--:|
+| 100/s | can0 | 1000 | 999 | 1 | 2377 | 12.534 | 12.899 | 22.403 | 72.934 | – | 17.1 / 21.9 |
+| 500/s | can0 | 1000 | 1000 | 0 | 7061 | 5.417 | 7.628 | 37.368 | 80.659 | – | 47.3 / 64.2 |
+| 1000/s | can0 | 1000 | 1000 | 0 | 12483 | 5.445 | 7.582 | 14.929 | 37.431 | – | 62.2 / 75.9 |
+| 2000/s | can0 | 1000 | 999 | 1 | 25954 | 5.839 | 9.025 | 72.18 | 95.614 | – | 64.9 / 83.6 |
+| bus max | can0 | 1000 | 1000 | 0 | 52283 | 8.265 | 13.019 | 126.156 | 214.301 | – | 80.1 / 95.6 |
 

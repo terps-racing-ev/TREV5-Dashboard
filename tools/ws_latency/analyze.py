@@ -37,7 +37,9 @@ def summarize(out, name):
             "pass": name,
             "run": r["run"],
             "direction": r["direction"],
-            "rate": r["rate_per_bus"],
+            # Mixed runs are labeled by their receive rate; the transmit rate is fixed.
+            "rate": r.get("rx_rate_per_bus", r["rate_per_bus"]),
+            "mixed": r.get("mode") == "mixed",
             "dash_cpu_mean": round(sum(cpu) / len(cpu), 1) if cpu else None,
             "dash_cpu_max": max(cpu) if cpu else None,
             "buses": {},

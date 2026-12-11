@@ -171,6 +171,11 @@ per bus and watches for them on CAN.
 python3 trevie_test.py --url ws://<pi-address>:8765 --out results.json
 ```
 
+Add `--mode mixed` to test both directions at once: transmit requests at a
+constant `--tx-rate` on `--tx-bus`, while the receive rates scale up on both
+buses. `--tx-id` sets the transmit ID. CAN arbitration favors lower IDs, so at
+bus max an ID below `0x7A0` keeps the transmits from being starved.
+
 Rename the files to `results_<name>.json` and `probe_<name>.json` in one folder.
 Then summarize the runs and print Markdown tables of every run:
 
