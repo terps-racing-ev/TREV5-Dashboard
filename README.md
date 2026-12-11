@@ -30,10 +30,11 @@ accept connections from other machines.
 Any client that can connect can transmit on both buses, and there is no
 authentication. Only expose the bridge on a network you trust.
 
-The bridge is one `can-websocket` thread with two channels to the CAN manager
+The bridge is one `can-websocket` thread with three channels to the CAN manager
 (`can-rx`). The CAN manager sends every received frame to the bridge, and the
-bridge sends transmit requests back. A wakeup socket makes the CAN manager send
-them right away. The CAN manager owns both CAN sockets and does all CAN I/O.
+bridge sends transmit requests and new dashboards back. A wakeup socket makes
+the CAN manager handle them right away. The CAN manager owns both CAN sockets
+and does all CAN I/O.
 
 Each received frame reaches every client as one text message:
 
@@ -69,6 +70,64 @@ Limits:
   until it catches up. Other clients aren't affected.
 - **CAN manager to bridge:** frames are queued up to 1024 deep. If the bridge
   falls behind, newer frames are dropped.
+
+The CAN stream answers on `/` and `/can`. Other paths get HTTP 404, except
+`/config`.
+
+### Live config and dashboard switching
+
+Clients on `ws://<dashboard-address>:<port>/config` can read the config, upload
+a new one, and switch the active dashboard without restarting the dashboard.
+They share the port and the 16-client limit with the CAN stream, but don't
+receive CAN frames.
+
+Every request is a JSON text message with a `type`. `req` is optional, and any
+JSON value in it comes back in the reply.
+
+```json
+{"type":"get_config","req":1}
+{"type":"put_config","req":2,"base_revision":7,"config":{"active_dashboard_id":"...","dashboards":[...]}}
+{"type":"set_active_dashboard","req":3,"id":"dash-1779601525114-84301"}
+```
+
+- `get_config` replies `{"type":"config","req":1,"revision":7,"config":{...}}`.
+- `put_config` replaces the whole config file. `base_revision` is optional.
+  When set, the upload is refused if another change landed since that revision.
+- `set_active_dashboard` changes `active_dashboard_id` and saves it.
+
+Changes reply once they are saved and handed to the CAN manager:
+
+```json
+{"type":"result","req":2,"ok":true,"revision":8}
+{"type":"result","req":2,"ok":false,"error":"invalid_config","detail":"active_dashboard_id does not match a dashboard"}
+```
+
+Every config client, including the sender, then gets
+`{"type":"config_changed","revision":8,"active_dashboard_id":"..."}`.
+`revision` counts changes since the dashboard started.
+
+Errors:
+- `invalid_request`: not JSON, or not one of the requests above
+- `invalid_config`: the config doesn't parse, `active_dashboard_id` matches no
+  dashboard, dashboard IDs repeat, a display size isn't positive, or a gauge
+  `type` isn't `SimpleGauge`, `UnsignedLinearGauge` or `SignedLinearGauge`
+- `unknown_dashboard`: `set_active_dashboard` named a dashboard that isn't in
+  the config
+- `conflict`: `base_revision` isn't the current revision
+- `dbc_change_unsupported`: the upload changes `can_dbcs`. DBCs only load at
+  startup.
+- `busy`: another change is still being applied
+- `save_failed`: the config file couldn't be written
+- `can_stopped`: the file was saved, but the CAN manager isn't running to show it
+
+The config is written to a temporary file next to it, synced, and renamed over
+the original, so a power cut leaves either the old or the new file. Fields the
+dashboard doesn't use, such as `brightness` and dashboard names, are kept as
+uploaded. Messages on `/config` can be up to 1 MB.
+
+After a switch or upload, every gauge on the new dashboard starts stale and
+shows its value once its signal arrives again. The CAN manager swaps its signal
+map and the UI together, so values never land on the wrong gauge.
 
 ## Cross-build in WSL
 

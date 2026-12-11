@@ -2,6 +2,7 @@ use crate::{
     Dash,
     can_websocket::{CanLink, RxFrame},
     config::SignalGaugeMap,
+    config_websocket::Reload,
 };
 use can_decode::{DecodedMessage, Parser};
 use nix::errno::Errno;
@@ -113,7 +114,9 @@ pub fn can_manager(
         drop(fds);
 
         if let Some(link) = &mut ws
-            && (!drain_wake(link, ready.get(2).copied()) || !transmit_from_ws(link, &buses))
+            && (!drain_wake(link, ready.get(2).copied())
+                || !transmit_from_ws(link, &buses)
+                || !reload_from_ws(link, &mut signal_gauges, &ui_weak)?)
         {
             ws = None;
         }
@@ -236,6 +239,35 @@ fn transmit_from_ws(link: &CanLink, buses: &[CanSocket; 2]) -> bool {
     }
 }
 
+// Show the newest dashboard a config client sent. Returns Ok(false) once the
+// WebSocket thread is gone.
+//
+// Gauge updates go to the UI by row index, so the new signal map and the new
+// rows must take effect together. Earlier updates were already posted under the
+// old map, and the UI runs posted closures in order, so they land on the old
+// rows. Updates from this cycle on use the new map and land on the new rows.
+fn reload_from_ws(
+    link: &CanLink,
+    signal_gauges: &mut SignalGaugeMap,
+    ui_weak: &Weak<Dash>,
+) -> io::Result<bool> {
+    let mut latest = None;
+    let connected = loop {
+        match link.reload.try_recv() {
+            Ok(reload) => latest = Some(reload),
+            Err(TryRecvError::Empty) => break true,
+            Err(TryRecvError::Disconnected) => break false,
+        }
+    };
+    if let Some(Reload { dashboard }) = latest {
+        *signal_gauges = dashboard.signal_gauges();
+        ui_weak
+            .upgrade_in_event_loop(move |ui| dashboard.show(&ui))
+            .map_err(io::Error::other)?;
+    }
+    Ok(connected)
+}
+
 // Figure out what indices need changes and add them + change last updated timestamp
 fn collect_gauge_updates(
     message: &DecodedMessage,
@@ -284,7 +316,7 @@ mod tests {
         let config_dir = path.parent().unwrap();
         let can_dbcs = config.can_dbcs(config_dir).unwrap();
         let decoders = load_decoders(config_dir, &can_dbcs).unwrap();
-        let (_, mut signal_gauges) = config.active_dashboard().unwrap().gauge_rows();
+        let mut signal_gauges = config.active_dashboard().unwrap().signal_gauges();
         let speed_index = signal_gauges["VCU_Speed_MPH"].0;
         let id = ExtendedId::new(2_366_636_528 & 0x1fff_ffff).unwrap();
         let mut updates = HashMap::new();
