@@ -42,7 +42,7 @@ export component SimpleGauge inherits Rectangle {
             : max(0px, root.height - 2 * root.text-inset);
         text: root.gauge.label;
         color: root.text-brush;
-        font-size: min(20px, self.height);
+        font-size: min(22px, self.height);
         horizontal-alignment: root.gauge.show-value ? left : center;
         vertical-alignment: center;
         overflow: elide;
@@ -55,7 +55,7 @@ export component SimpleGauge inherits Rectangle {
         height: max(0px, root.height - self.y - root.text-inset);
         text: root.gauge.is-stale ? "---" : root.gauge.value.to-fixed(root.gauge.decimal-places);
         color: root.text-brush;
-        font-size: min(64px, self.height * 0.75, self.width / max(1, self.text.character-count));
+        font-size: 1.1 * min(64px, self.height * 0.75, self.width / max(1, self.text.character-count));
         horizontal-alignment: center;
         vertical-alignment: center;
         overflow: elide;
